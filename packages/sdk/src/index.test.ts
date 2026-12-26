@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Effect, Either } from 'effect';
-import { make, RequestError, ResponseError, type BoringError } from './index';
+import { Duration, Effect, Either, TestClock, TestContext } from 'effect';
+import { make, RequestError, ResponseError, type BoringError } from './index.js';
 
 const MACHINE = {
 	id: 'm1',
@@ -70,6 +70,12 @@ async function failureOf<A>(effect: Effect.Effect<A, BoringError>): Promise<Bori
 	return either.left;
 }
 
+function timeRetries<A, E>(request: Effect.Effect<A, E>) {
+	return Effect.runPromise(
+		request.pipe(Effect.timed, TestClock.adjustWith(1000), Effect.provide(TestContext.TestContext))
+	);
+}
+
 describe('make — base URL and auth', () => {
 	it('strips trailing slashes from baseUrl and joins the path', async () => {
 		fetchMock.mockResolvedValue(ok(MACHINE));
@@ -77,14 +83,6 @@ describe('make — base URL and auth', () => {
 		await Effect.runPromise(make({ baseUrl: 'http://host:8080///' }).getMachine('id'));
 
 		expect(calledUrl()).toBe('http://host:8080/v1/machines/id');
-	});
-
-	it('defaults baseUrl to localhost:8080', async () => {
-		fetchMock.mockResolvedValue(ok(MACHINE));
-
-		await Effect.runPromise(make().getMachine('id'));
-
-		expect(calledUrl()).toBe('http://localhost:8080/v1/machines/id');
 	});
 
 	it('sends a bearer token when provided', async () => {
@@ -95,23 +93,16 @@ describe('make — base URL and auth', () => {
 		const headers = calledInit().headers as Record<string, string>;
 		expect(headers.authorization).toBe('Bearer secret');
 	});
-
-	it('omits the Authorization header when no token is given', async () => {
-		fetchMock.mockResolvedValue(ok(MACHINE));
-
-		await Effect.runPromise(make().getMachine('id'));
-
-		const headers = calledInit().headers as Record<string, string>;
-		expect(headers.authorization).toBeUndefined();
-	});
 });
 
 describe('getMachine', () => {
-	it('decodes a valid machine response', async () => {
+	it('requests the default local endpoint without authorization and decodes the machine', async () => {
 		fetchMock.mockResolvedValue(ok(MACHINE));
 
 		const machine = await Effect.runPromise(make().getMachine('id'));
 
+		expect(calledUrl()).toBe('http://localhost:8080/v1/machines/id');
+		expect(new Headers(calledInit().headers).has('authorization')).toBe(false);
 		expect(machine).toEqual(MACHINE);
 	});
 
@@ -184,17 +175,21 @@ describe('createMachine', () => {
 	it('retries on 5xx and succeeds', async () => {
 		fetchMock.mockResolvedValueOnce(err(503, 'busy')).mockResolvedValueOnce(ok(MACHINE));
 
-		const machine = await Effect.runPromise(make().createMachine({ template: 'python' }));
+		const [elapsed, machine] = await timeRetries(make().createMachine({ template: 'python' }));
 
+		expect(Duration.toMillis(elapsed)).toBe(250);
 		expect(machine).toEqual(MACHINE);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
 	it('gives up after three attempts on persistent 5xx', async () => {
-		fetchMock.mockResolvedValue(err(500, 'boom'));
+		fetchMock.mockImplementation(async () => err(500, 'boom'));
 
-		const failure = await failureOf(make().createMachine({ template: 'python' }));
+		const [elapsed, failure] = await timeRetries(
+			Effect.flip(make().createMachine({ template: 'python' }))
+		);
 
+		expect(Duration.toMillis(elapsed)).toBe(250 + 500);
 		expect(failure).toMatchObject({ _tag: 'ResponseError', status: 500 });
 		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
@@ -242,10 +237,10 @@ describe('volumes', () => {
 		expect(JSON.parse(calledBody())).toEqual({ ttl_seconds: 3600 });
 	});
 
-	it('createVolume sends an empty body when ttl is omitted or zero', async () => {
+	it.each([undefined, 0])('createVolume sends an empty body for ttl %s', async (ttl) => {
 		fetchMock.mockResolvedValue(ok(VOLUME));
 
-		await Effect.runPromise(make().createVolume());
+		await Effect.runPromise(make().createVolume(ttl));
 
 		expect(JSON.parse(calledBody())).toEqual({});
 	});
@@ -378,12 +373,12 @@ describe('exec', () => {
 		expect(JSON.parse(calledBody())).toEqual({ command: 'sleep 99', timeout_seconds: 5 });
 	});
 
-	it('does not retry (commands are not idempotent) and surfaces the busy 409', async () => {
-		fetchMock.mockResolvedValue(err(409, 'machine console is busy'));
+	it.each([409, 503])('does not repeat a command after HTTP %i', async (status) => {
+		fetchMock.mockImplementation(async () => err(status));
 
 		const failure = await failureOf(make().exec('m1', 'echo hi'));
 
-		expect(failure).toMatchObject({ _tag: 'ResponseError', status: 409 });
+		expect(failure).toMatchObject({ _tag: 'ResponseError', status });
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 });
