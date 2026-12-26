@@ -50,8 +50,6 @@ jobs:
       # npm 11.14.1+ is required for the repository's min-release-age gate.
       - run: npm install --global npm@11.16.0
       - run: npm ci
-      # The web workspace's vitest browser-mode project drives real chromium.
-      - run: npx playwright install --with-deps chromium
       - run: npm run check
       - run: npm run lint
       - run: npm test -w boring-computers-sdk
